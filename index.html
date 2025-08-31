@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Blocky Ballz</title>
+<style>
+  :root{
+    --bg1:#0e1726; --bg2:#13223a;
+    --hud:#ffffffcc; --hud-text:#0b1a1a;
+    --liquid1:#c7f1ff; --liquid2:#5ecbff;
+    --strong1:#b7ffcf; --strong2:#57d98e;
+    --normal1:#bfe4ff; --normal2:#5db6ff;
+    --multi1:#e0c7ff; --multi2:#a67cff;
+  }
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,var(--bg1),var(--bg2));color:#e9f1ff;font-family:system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial,sans-serif}
+  .wrap{max-width:980px;margin:24px auto;padding:0 16px}
+  .hud{display:flex;justify-content:space-between;align-items:center;margin:10px 0 8px}
+  .badge{background:var(--hud);color:var(--hud-text);padding:6px 10px;border-radius:10px;font-weight:800;min-width:120px;text-align:center}
+  .controls{opacity:.95}
+  button{cursor:pointer;border-radius:10px;border:1px solid #9cc2ff;padding:8px 12px;font-weight:700;background:#14345a;color:#e9f1ff}
+  button:hover{filter:brightness(1.08)}
+  canvas{display:block;width:100%;height:auto;aspect-ratio:4/3;background:#0b1220;border-radius:16px;box-shadow:0 16px 40px rgba(0,0,0,.35)}
+  .hint{opacity:.8;text-align:center;margin:10px 0 18px}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="badge" id="score">Score: 000000</div>
+      <div class="controls">
+        <button id="btnPause">Pause ⏸</button>
+        <button id="btnNew">New Game 🔁</button>
+      </div>
+      <div class="badge" id="lives">Lives: 3</div>
+    </div>
+    <canvas id="game" width="960" height="720"></canvas>
+    <div class="hint">A/D or ←/→ to move · Space to launch · P to pause · Power-ups: ↔️ widen, 🧪 slow, 🎾 multiball · 💧 Liquid bricks shrink on hit · 💥 TNT: hit → blink 3s → boom (chains). Next level scrolls in.</div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const livesEl = document.getElementById('lives');
+  const btnPause = document.getElementById('btnPause');
+  const btnNew = document.getElementById('btnNew');
+
+  // --- Constants ---
+  const W = canvas.width, H = canvas.height;
+  const PADDLE_BASE_W = 120, PADDLE_H = 18, PADDLE_SPEED = 560;
+  const BALL_SPEED = 380;
+  const ROWS = 6, COLS = 12;
+  const BRICK_W = Math.floor((W - 120) / COLS);
+  const BRICK_H = 30;
+  const BRICK_TOP = 90, BRICK_LEFT = Math.floor((W - COLS*BRICK_W)/2);
+  const DROP_CHANCE = 0.25;
+  const SLOW_ZONE_H = 160; // potion slows ball near bottom only
+
+  // Brick types
+  const B_NORMAL = 'normal';
+  const B_STRONG = 'strong';
+  const B_TNT = 'tnt';
+  const B_LIQUID = 'liquid'; // shrinks paddle on hit
+  const B_MULTI = 'multi';   // spawns extra balls immediately on hit
+
+  // Power items (drops)
+  const PU_WIDE = 'WIDEPAD';
+  const PU_POTION = 'POTION';
+  const PU_MULTI = 'MULTI';
+  const POWER_ICONS = { [PU_WIDE]:'↔️', [PU_POTION]:'🧪', [PU_MULTI]:'🎾' };
+
+  // --- State ---
+  let keys = new Set();
+  let paused = false;
+  let score = 0;
+  let lives = 3;
+  let balls = [];
+  let paddle, bricks, powerDrops;
+  let awaitingLaunch = true; // ball sticks to paddle until space pressed
+  let wideTimer = 0; // seconds remaining
+  let potionTimer = 0; // seconds remaining
+  let bubbles = []; // visual bubbles when potion active
+  let explosions = []; // TNT explosion FX
+
+  // level scroll-in
+  let levelScroll = 0; // y-offset applied to bricks
+  let levelScrolling = false;
+
+  const rand = (a,b) => Math.random()*(b-a)+a;
+  const clamp = (v,min,max)=>Math.max(min,Math.min(max,v));
+
+  function resetGame(){
+    score = 0; lives = 3; wideTimer = 0; potionTimer = 0; bubbles=[]; explosions=[];
+    levelScroll = 0; levelScrolling = false;
+    createPaddle();
+    makeLevel();
+    balls = [makeBall(true)];
+    powerDrops = [];
+    awaitingLaunch = true;
+    paused = false;
+    updateHUD();
+  }
+
+  function createPaddle(){
+    paddle = { w: PADDLE_BASE_W, h: PADDLE_H, x: (W - PADDLE_BASE_W)/2, y: H - 60 };
+  }
+  function makeBall(stuck=false, x=paddle.x + paddle.w/2, y=paddle.y - 12, angle = (-Math.PI/3) + rand(-0.2,0.2), speed=BALL_SPEED){
+    return { x, y, r: 9, vx: Math.cos(angle)*speed, vy: Math.sin(angle)*speed, stuck };
+  }
+
+  function makeLevel(){
+    bricks = [];
+    const tntCount = 6; const tntPos = new Set();
+    while(tntPos.size < tntCount) tntPos.add(Math.floor(Math.random()*ROWS*COLS));
+    for(let r=0;r<ROWS;r++){
+      for(let c=0;c<COLS;c++){
+        const i=r*COLS+c; let type;
+        if(tntPos.has(i)) type = B_TNT; else {
+          const k=Math.random();
+          // ~12% liquid, ~10% multi, ~20% strong, rest normal
+          type = k<0.12 ? B_LIQUID : (k<0.22 ? B_MULTI : (k<0.42 ? B_STRONG : B_NORMAL));
+        }
+        bricks.push({ r,c, type, hits: type===B_STRONG?2:1, alive:true, tntState:null, tntTimer:0 });
+      }
+    }
+  }
+
+  function updateHUD(){
+    scoreEl.textContent = `Score: ${String(score).padStart(6,'0')}`;
+    livesEl.textContent = `Lives: ${lives}`;
+    btnPause.textContent = paused ? 'Resume ▶︎' : 'Pause ⏸';
+  }
+
+  // Input
+  window.addEventListener('keydown', e=>{
+    if(['ArrowLeft','ArrowRight','a','d','A','D',' ' ,'p','P'].includes(e.key)) e.preventDefault();
+    if(e.key==='p'||e.key==='P'){ paused=!paused; updateHUD(); }
+    if(e.key===' '){ if(awaitingLaunch){ launchBall(); } }
+    if(e.key==='ArrowLeft'||e.key==='a'||e.key==='A') keys.add('left');
+    if(e.key==='ArrowRight'||e.key==='d'||e.key==='D') keys.add('right');
+  });
+  window.addEventListener('keyup', e=>{
+    if(e.key==='ArrowLeft'||e.key==='a'||e.key==='A') keys.delete('left');
+    if(e.key==='ArrowRight'||e.key==='d'||e.key==='D') keys.delete('right');
+  });
+
+  canvas.addEventListener('mousemove', e=>{
+    const rect = canvas.getBoundingClientRect();
+    const mx = (e.clientX - rect.left) * (canvas.width/rect.width);
+    paddle.x = clamp(mx - paddle.w/2, 10, W - paddle.w - 10);
+  });
+  btnPause.onclick=()=>{ paused=!paused; updateHUD(); };
+  btnNew.onclick=()=> resetGame();
+
+  function launchBall(){ awaitingLaunch=false; balls.forEach(b=>{ if(b.stuck){ b.stuck=false; b.vy = -Math.abs(b.vy); } }); }
+
+  function aabbCircleCollision(cx, cy, r, rx, ry, rw, rh){
+    const nx = clamp(cx, rx, rx+rw);
+    const ny = clamp(cy, ry, ry+rh);
+    const dx = cx - nx, dy = cy - ny;
+    return dx*dx + dy*dy <= r*r;
+  }
+  function rectsOverlap(a,b){ return !(a.x>b.x+b.w || a.x+a.w<b.x || a.y>b.y+b.h || a.y+a.h<b.y); }
+  function brickRect(b){
+    const x=BRICK_LEFT + b.c*BRICK_W;
+    const y=BRICK_TOP + b.r*BRICK_H + levelScroll;
+    return {x,y,w:BRICK_W-2,h:BRICK_H-2};
+  }
+  function brickCenter(b){ const r=brickRect(b); return [r.x+r.w/2, r.y+r.h/2]; }
+
+  function spawnDrop(x,y){
+    if(Math.random()>DROP_CHANCE) return;
+    const r = Math.random();
+    const type = r < 0.34 ? PU_WIDE : (r < 0.67 ? PU_POTION : PU_MULTI);
+    powerDrops.push({x,y,vy:160,type,active:true});
+  }
+  function applyDrop(type){
+    if(type===PU_WIDE){ paddle.w = Math.min(paddle.w + 120, 300); wideTimer = 12; }
+    if(type===PU_POTION){ potionTimer = 14; }
+    if(type===PU_MULTI){
+      // spawn 3 balls from paddle center with spread
+      const cx = paddle.x + paddle.w/2, cy = paddle.y - 12;
+      const base = -Math.PI/3;
+      const angs = [base-0.35, base, base+0.35];
+      for(const a of angs){ balls.push(makeBall(false, cx, cy, a)); }
+    }
+  }
+
+  function armTNT(br){ if(br.tntState||!br.alive) return; br.tntState='armed'; br.tntTimer=3.0; }
+  function triggerExplosion(br){
+    if(!br.alive) return;
+    const [cx,cy]=brickCenter(br);
+    explosions.push({ x:cx, y:cy, t:0, dur:0.45 });
+    br.alive=false; score+=50; spawnDrop(cx,cy);
+    // affect neighbors; TNT neighbors chain explode immediately
+    for(let dr=-1; dr<=1; dr++){
+      for(let dc=-1; dc<=1; dc++){
+        if(dr===0&&dc===0) continue;
+        const nr=br.r+dr, nc=br.c+dc;
+        if(nr<0||nr>=ROWS||nc<0||nc>=COLS) continue;
+        const nb = bricks.find(x=>x.r===nr && x.c===nc);
+        if(!nb || !nb.alive) continue;
+        if(nb.type===B_TNT){ triggerExplosion(nb); }
+        else {
+          nb.hits -= 1;
+          if(nb.type===B_LIQUID){ paddle.w = Math.max(70, paddle.w - 60); }
+          if(nb.hits<=0){
+            nb.alive=false; score += (nb.type===B_STRONG?40:(nb.type===B_LIQUID?30:(nb.type===B_MULTI?50:25)));
+            const [nx,ny]=brickCenter(nb); spawnDrop(nx,ny);
+          } else { score += 10; }
+        }
+      }
+    }
+  }
+
+  function gameOver(){
+    paused=true;
+    setTimeout(()=>{ if(confirm('Game over! Play again?')) resetGame(); },50);
+  }
+
+  // Game loop
+  let last=performance.now(); let nowTime=last;
+  function loop(now){
+    const dt = Math.min(0.033, (now-last)/1000); last=now; nowTime=now;
+    if(!paused) update(dt);
+    draw(); requestAnimationFrame(loop);
+  }
+
+  function update(dt){
+    // level scroll
+    if(levelScrolling){ levelScroll += 480*dt; if(levelScroll>=0){ levelScroll=0; levelScrolling=false; } }
+
+    // timers
+    if(wideTimer>0){ wideTimer-=dt; if(wideTimer<=0) paddle.w=PADDLE_BASE_W; }
+    if(potionTimer>0){
+      potionTimer-=dt;
+      // visual bubbles while active (near bottom only)
+      for(let i=0;i<3;i++){
+        bubbles.push({ x: rand(20,W-20), y: H+rand(0,30), r: rand(2,6), vy: -rand(60,120), life: rand(0.8,1.6) });
+      }
+    }
+    bubbles = bubbles.filter(b=>{ b.y += b.vy*dt; b.life -= dt; return b.y>H-SLOW_ZONE_H-40 && b.life>0; });
+
+    // input
+    let vx=0; if(keys.has('left')) vx-=PADDLE_SPEED; if(keys.has('right')) vx+=PADDLE_SPEED;
+    paddle.x = clamp(paddle.x + vx*dt, 10, W - paddle.w - 10);
+
+    // balls
+    for(const b of balls){
+      if(b.stuck){ b.x=paddle.x+paddle.w/2; b.y=paddle.y-12; continue; }
+      // potion slows ball only near bottom
+      let scale=1; if(potionTimer>0 && b.y > H - SLOW_ZONE_H){ const depth=(b.y-(H-SLOW_ZONE_H))/SLOW_ZONE_H; scale = 1 - 0.45*depth; }
+      const vxBall=b.vx*scale, vyBall=b.vy*scale;
+      b.x += vxBall*dt; b.y += vyBall*dt;
+      if(b.x < b.r){ b.x=b.r; b.vx=Math.abs(b.vx); }
+      if(b.x > W-b.r){ b.x=W-b.r; b.vx=-Math.abs(b.vx); }
+      if(b.y < b.r){ b.y=b.r; b.vy=Math.abs(b.vy); }
+      if(b.y > H + b.r){
+        const i=balls.indexOf(b); if(i>=0) balls.splice(i,1);
+        if(balls.length===0){ lives--; updateHUD(); if(lives<=0){ gameOver(); return; } balls=[makeBall(true)]; awaitingLaunch=true; }
+        break;
+      }
+      if(levelScrolling) continue; // wait till bricks settle
+
+      // paddle
+      if(aabbCircleCollision(b.x,b.y,b.r, paddle.x,paddle.y,paddle.w,paddle.h)){
+        b.y = paddle.y - b.r - 0.1;
+        const hit = (b.x - (paddle.x + paddle.w/2)) / (paddle.w/2);
+        const speed = Math.hypot(b.vx,b.vy);
+        const angle = (-Math.PI/3) * 0.6 * hit;
+        b.vx = Math.sin(angle)*speed; b.vy = -Math.abs(Math.cos(angle)*speed);
+      }
+
+      // bricks
+      const region={
+        minr: Math.max(0, Math.floor((b.y - b.r - (BRICK_TOP+levelScroll))/BRICK_H)),
+        maxr: Math.min(ROWS-1, Math.floor((b.y + b.r - (BRICK_TOP+levelScroll))/BRICK_H)),
+        minc: Math.max(0, Math.floor((b.x - b.r - BRICK_LEFT)/BRICK_W)),
+        maxc: Math.min(COLS-1, Math.floor((b.x + b.r - BRICK_LEFT)/BRICK_W)),
+      };
+      outer: for(let r=region.minr; r<=region.maxr; r++){
+        for(let c=region.minc; c<=region.maxc; c++){
+          const br = bricks.find(x=>x.r===r && x.c===c && x.alive);
+          if(!br) continue; const rect = brickRect(br);
+          if(aabbCircleCollision(b.x,b.y,b.r, rect.x,rect.y,rect.w,rect.h)){
+            const prevX = b.x - vxBall*dt, prevY = b.y - vyBall*dt;
+            const wasLeft = prevX <= rect.x, wasRight = prevX >= rect.x+rect.w;
+            const wasAbove = prevY <= rect.y, wasBelow = prevY >= rect.y+rect.h;
+            if(wasLeft && !wasRight){ b.vx = -Math.abs(b.vx); b.x = rect.x - b.r - 0.1; }
+            else if(wasRight && !wasLeft){ b.vx = Math.abs(b.vx); b.x = rect.x + rect.w + b.r + 0.1; }
+            else if(wasAbove && !wasBelow){ b.vy = -Math.abs(b.vy); b.y = rect.y - b.r - 0.1; }
+            else { b.vy = Math.abs(b.vy); b.y = rect.y + rect.h + b.r + 0.1; }
+
+            // brick effects
+            if(br.type===B_TNT){ armTNT(br); }
+            else if(br.type===B_MULTI){
+              // spawn 3 balls from the brick, then remove it
+              const [cx,cy] = brickCenter(br);
+              const base = -Math.PI/3;
+              const angs = [base-0.35, base, base+0.35];
+              for(const a of angs){ balls.push(makeBall(false, cx, cy, a)); }
+              br.alive=false; score+=50;
+            }
+            else {
+              if(br.type===B_LIQUID) paddle.w = Math.max(70, paddle.w - 60);
+              br.hits -= 1;
+              if(br.hits<=0){ br.alive=false; score += (br.type===B_STRONG?40:(br.type===B_LIQUID?30:25)); const [cx,cy]=brickCenter(br); spawnDrop(cx,cy); }
+              else score += 10;
+            }
+            break outer;
+          }
+        }
+      }
+    }
+
+    // armed TNT countdown
+    for(const br of bricks){
+      if(br.alive && br.type===B_TNT && br.tntState==='armed'){
+        br.tntTimer -= dt; if(br.tntTimer<=0){ br.tntState='exploded'; triggerExplosion(br); }
+      }
+    }
+
+    // explosion FX
+    explosions = explosions.filter(ex=>{ ex.t += dt; return ex.t < ex.dur; });
+
+    // drops
+    for(const d of powerDrops){ if(!d.active) continue; d.y += d.vy*dt; }
+    for(const d of powerDrops){
+      if(!d.active) continue;
+      if(d.y>H+30){ d.active=false; continue; }
+      // rectangle-rectangle pickup (reliable)
+      const pr = {x:paddle.x, y:paddle.y, w:paddle.w, h:paddle.h};
+      const dr = {x:d.x-12, y:d.y-12, w:24, h:24};
+      if(rectsOverlap(pr,dr)){ d.active=false; applyDrop(d.type); }
+    }
+
+    // win → next level scrolls down
+    if(!levelScrolling && bricks.every(b=>!b.alive)){
+      score += 500; makeLevel(); levelScroll = -H; levelScrolling = true; balls=[makeBall(true)]; awaitingLaunch=true;
+    }
+  }
+
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+
+    // potion bubbles visual
+    if(potionTimer>0){
+      for(const bub of bubbles){ ctx.globalAlpha=Math.max(0,Math.min(1,bub.life)); ctx.fillStyle='#ccf2ff'; ctx.beginPath(); ctx.arc(bub.x,bub.y,bub.r,0,Math.PI*2); ctx.fill(); ctx.globalAlpha=1; }
+    }
+
+    // bricks
+    for(const b of bricks){
+      if(!b.alive) continue; const {x,y,w,h} = brickRect(b); if(y+h<0||y>H) continue;
+      if(b.type===B_TNT){
+        // use concrete colors (canvas can't read CSS var() here)
+        const grd=ctx.createLinearGradient(x,y,x,y+h); grd.addColorStop(0,'#ffb3a3'); grd.addColorStop(1,'#ff6e47');
+        let alpha=1; if(b.tntState==='armed'){ const t=(performance.now()/200)|0; alpha=(t%2)?1.0:0.45; }
+        ctx.globalAlpha=alpha; ctx.fillStyle=grd; ctx.fillRect(x,y,w,h); ctx.globalAlpha=1;
+        ctx.strokeStyle='#5b190a'; ctx.lineWidth=2; ctx.strokeRect(x+0.5,y+0.5,w-1,h-1);
+        ctx.fillStyle='#4b0e00'; ctx.font='bold 16px system-ui'; ctx.textAlign='center'; ctx.textBaseline='middle';
+        ctx.fillText(b.tntState==='armed'?'⏱ TNT':'TNT', x+w/2, y+h/2);
+      } else if(b.type===B_LIQUID){
+        const grd=ctx.createLinearGradient(x,y,x,y+h); grd.addColorStop(0,'#c7f1ff'); grd.addColorStop(1,'#5ecbff');
+        ctx.fillStyle=grd; ctx.fillRect(x,y,w,h); ctx.strokeStyle='rgba(255,255,255,.45)'; ctx.strokeRect(x+0.5,y+0.5,w-1,h-1);
+        ctx.fillStyle='rgba(255,255,255,.7)'; for(let i=0;i<3;i++){ ctx.beginPath(); ctx.arc(x+10+i*12, y+8+((i*7)%h), 3, 0, Math.PI*2); ctx.fill(); }
+      } else if(b.type===B_MULTI){
+        const grd=ctx.createLinearGradient(x,y,x,y+h); grd.addColorStop(0,'#e0c7ff'); grd.addColorStop(1,'#a67cff');
+        ctx.fillStyle=grd; ctx.fillRect(x,y,w,h); ctx.strokeStyle='rgba(255,255,255,.45)'; ctx.strokeRect(x+0.5,y+0.5,w-1,h-1);
+        ctx.fillStyle='#2b0a44'; ctx.font='bold 18px system-ui'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('★', x+w/2, y+h/2+1);
+      } else {
+        const grd=ctx.createLinearGradient(x,y,x,y+h);
+        if(b.hits>1){ grd.addColorStop(0,'#b7ffcf'); grd.addColorStop(1,'#57d98e'); }
+        else { grd.addColorStop(0,'#bfe4ff'); grd.addColorStop(1,'#5db6ff'); }
+        ctx.fillStyle=grd; ctx.fillRect(x,y,w,h); ctx.strokeStyle='rgba(255,255,255,.35)'; ctx.strokeRect(x+0.5,y+0.5,w-1,h-1);
+        if(b.hits>1){ ctx.fillStyle='#0a2a17'; ctx.font='bold 14px system-ui'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('2×', x+w/2-2, y+h/2+1); }
+      }
+    }
+
+    // explosion FX (TNT)
+    for(const ex of explosions){
+      const p=ex.t/ex.dur; const r=20+p*70; const a=1-p;
+      const grd=ctx.createRadialGradient(ex.x,ex.y,r*0.2,ex.x,ex.y,r);
+      grd.addColorStop(0,`rgba(255,220,120,${0.8*a})`);
+      grd.addColorStop(0.4,`rgba(255,120,60,${0.6*a})`);
+      grd.addColorStop(1,'rgba(255,120,60,0)');
+      ctx.fillStyle=grd; ctx.beginPath(); ctx.arc(ex.x,ex.y,r,0,Math.PI*2); ctx.fill();
+    }
+
+    // paddle (explicit color; don't rely on CSS var in canvas)
+    ctx.fillStyle='#ffffff';
+    roundRect(ctx, paddle.x, paddle.y, paddle.w, paddle.h, 9, true);
+
+    // balls
+    for(const b of balls){
+      ctx.beginPath(); ctx.fillStyle='#ffffff'; ctx.arc(b.x,b.y,b.r,0,Math.PI*2); ctx.fill();
+      // glossy highlight
+      ctx.beginPath(); ctx.fillStyle='rgba(255,255,255,.5)'; ctx.arc(b.x-b.r/3,b.y-b.r/3,b.r/3,0,Math.PI*2); ctx.fill();
+    }
+
+    // power drops
+    for(const d of powerDrops){ if(!d.active) continue; drawDrop(d); }
+
+    if(paused){ drawPause(); }
+    if(awaitingLaunch){ ctx.fillStyle = '#ffffffcc'; ctx.font = '700 22px system-ui'; ctx.textAlign='center'; ctx.fillText('Press SPACE to launch', W/2, H - 100); }
+  }
+
+  function drawDrop(d){
+    const size=24; ctx.save(); ctx.translate(d.x,d.y);
+    ctx.fillStyle='#0b1a1a'; roundRect(ctx,-size/2,-size/2,size,size,6,true);
+    ctx.fillStyle='#fff'; ctx.font='20px system-ui'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(POWER_ICONS[d.type],0,1);
+    ctx.restore();
+  }
+  function drawPause(){ ctx.fillStyle='rgba(0,0,0,.35)'; ctx.fillRect(0,0,W,H); ctx.fillStyle='#fff'; ctx.textAlign='center'; ctx.font='bold 36px system-ui'; ctx.fillText('Paused', W/2, H/2); }
+  function roundRect(ctx, x, y, w, h, r, fill){ ctx.beginPath(); ctx.moveTo(x+r, y); ctx.arcTo(x+w, y, x+w, y+h, r); ctx.arcTo(x+w, y+h, x, y+h, r); ctx.arcTo(x, y+h, x, y, r); ctx.arcTo(x, y, x+w, y, r); if(fill) ctx.fill(); else ctx.stroke(); }
+
+  // Start
+  resetGame(); requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
